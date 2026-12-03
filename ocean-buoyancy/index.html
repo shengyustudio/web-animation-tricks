@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>three.js ocean waves and a floating boat</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #6f8794; overflow: hidden; font: 14px/1.4 system-ui, sans-serif; color: #fff; }
+  canvas { display: block; }
+  p { position: absolute; left: 12px; top: 8px; margin: 0; opacity: .8; }
+</style>
+<script type="importmap">{ "imports": { "three": "https://unpkg.com/three@0.160.0/build/three.module.js" } }</script>
+</head>
+<body>
+<p>Waves are a sum of sines. The boat samples the same function at five points to float, pitch and roll.</p>
+<script type="module">
+// Explained in https://shengyugames.com/devlog/stormy-ocean-three-js
+import * as THREE from 'three';
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+document.body.appendChild(renderer.domElement);
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x6f8794);
+scene.fog = new THREE.Fog(0x6f8794, 60, 170);
+const camera = new THREE.PerspectiveCamera(50, 1, .1, 400);
+scene.add(new THREE.HemisphereLight(0xc8d6dc, 0x1d3440, 1.6));
+const sun = new THREE.DirectionalLight(0xffffff, 1.4); sun.position.set(30, 40, 20); scene.add(sun);
+
+// One height function used by both the water mesh and the boat, so they always agree.
+function waveH(x, z, t) {
+  return Math.sin(x * 0.055 + t * 0.9) * 1.55
+       + Math.sin(z * 0.042 - t * 0.7 + 1.7) * 1.25
+       + Math.sin((x + z) * 0.03 + t * 0.55) * 1.85
+       + Math.sin(x * 0.14 - z * 0.09 + t * 1.6) * 0.42
+       + Math.sin((x * 0.75 - z) * 0.11 + t * 2.1) * 0.22;
+}
+
+const oceanGeo = new THREE.PlaneGeometry(240, 240, 120, 120);
+oceanGeo.rotateX(-Math.PI / 2);
+oceanGeo.setAttribute('color', new THREE.BufferAttribute(new Float32Array(oceanGeo.attributes.position.count * 3), 3));
+const ocean = new THREE.Mesh(oceanGeo, new THREE.MeshLambertMaterial({ vertexColors: true }));
+scene.add(ocean);
+const deep = new THREE.Color(0x1f4a5a), foam = new THREE.Color(0xdeedf2), tmp = new THREE.Color();
+const smooth = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
+
+function updateOcean(t) {
+  const p = oceanGeo.attributes.position, n = oceanGeo.attributes.normal, c = oceanGeo.attributes.color;
+  const e = 0.6;
+  for (let i = 0; i < p.count; i++) {
+    const x = p.getX(i), z = p.getZ(i);
+    const h = waveH(x, z, t);
+    p.setY(i, h);
+    // Normal from finite differences: no computeVertexNormals() every frame.
+    const hx = waveH(x + e, z, t), hz = waveH(x, z + e, t);
+    const nx = -(hx - h) / e, nz = -(hz - h) / e;
+    const inv = 1 / Math.hypot(nx, 1, nz);
+    n.setXYZ(i, nx * inv, inv, nz * inv);
+    // White caps on the highest crests, broken into streaks so they don't read as flat paint.
+    const streak = 0.5 + 0.5 * Math.sin(x * 0.35 + z * 0.5 + t * 0.8) * Math.sin(x * 0.13 - z * 0.21 - t * 0.5);
+    tmp.copy(deep).lerp(foam, smooth(3.4, 5.0, h) * streak * 0.85);
+    c.setXYZ(i, tmp.r, tmp.g, tmp.b);
+  }
+  p.needsUpdate = n.needsUpdate = c.needsUpdate = true;
+}
+
+// A boat built from boxes, 20 long and 8 wide (the numbers the sampling points below use).
+const boat = new THREE.Group();
+const wood = new THREE.MeshLambertMaterial({ color: 0x6b4a32 });
+// Hull: a top-view outline with a pointed bow, extruded upward.
+const outline = new THREE.Shape([[-10, -3], [6, -3], [11, 0], [6, 3], [-10, 3]].map(([x, y]) => new THREE.Vector2(x, y)));
+const hullGeo = new THREE.ExtrudeGeometry(outline, { depth: 2.4, bevelEnabled: false });
+hullGeo.rotateX(-Math.PI / 2); hullGeo.translate(0, -0.6, 0);
+boat.add(new THREE.Mesh(hullGeo, wood));
+const mast = new THREE.Mesh(new THREE.CylinderGeometry(.25, .3, 14), wood); mast.position.y = 8; boat.add(mast);
+const sail = new THREE.Mesh(new THREE.PlaneGeometry(8, 9), new THREE.MeshLambertMaterial({ color: 0xefe6d2, side: THREE.DoubleSide }));
+sail.position.set(-1, 9, 0); boat.add(sail);
+scene.add(boat);
+
+const shipState = { y: 0, rx: 0, rz: 0 };
+function updateBoat(t, dt) {
+  const hC = waveH(0, 0, t);
+  const hBow = waveH(10, 0, t), hStern = waveH(-10, 0, t);
+  const hPort = waveH(0, -4, t), hStar = waveH(0, 4, t);
+  // Ease toward the water instead of snapping to it: the boat has weight.
+  const k = 1 - Math.exp(-dt * 2.1);
+  shipState.y  += (hC * 0.85 - shipState.y) * k;
+  shipState.rz += (Math.atan2(hBow - hStern, 20) * 0.85 - shipState.rz) * k;
+  shipState.rx += (Math.atan2(hPort - hStar, 8) * 0.8 - shipState.rx) * k;
+  boat.position.y = shipState.y;
+  boat.rotation.set(shipState.rx, 0, shipState.rz);
+}
+
+function resize() {
+  renderer.setSize(innerWidth, innerHeight);
+  camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+}
+addEventListener('resize', resize); resize();
+
+const clock = new THREE.Clock();
+renderer.setAnimationLoop(() => {
+  const dt = Math.min(clock.getDelta(), .05), t = clock.elapsedTime;
+  updateOcean(t);
+  updateBoat(t, dt);
+  const a = t * .06;
+  camera.position.set(Math.cos(a) * 42, 16, Math.sin(a) * 42);
+  camera.lookAt(0, 3, 0);
+  renderer.render(scene, camera);
+});
+</script>
+</body>
+</html>

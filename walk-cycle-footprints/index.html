@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>three.js walk cycle with footprints</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #e9dcc3; overflow: hidden; font: 14px/1.4 system-ui, sans-serif; color: #3a2f25; }
+  canvas { display: block; }
+  p { position: absolute; left: 12px; top: 8px; margin: 0; opacity: .75; max-width: 34em; }
+</style>
+<script type="importmap">{ "imports": { "three": "https://unpkg.com/three@0.160.0/build/three.module.js" } }</script>
+</head>
+<body>
+<p>The walk phase comes from distance travelled, not time, so the feet never slide. Prints are dropped where the foot lands and fade out.</p>
+<script type="module">
+// Explained in https://shengyugames.com/devlog/three-js-walk-cycle-footprints
+import * as THREE from 'three';
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+document.body.appendChild(renderer.domElement);
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0xe9dcc3);
+const camera = new THREE.PerspectiveCamera(40, 1, .1, 100);
+scene.add(new THREE.HemisphereLight(0xfff4e0, 0x8a7458, 2));
+const sun = new THREE.DirectionalLight(0xffffff, 1.2); sun.position.set(4, 8, 3); scene.add(sun);
+
+const sand = new THREE.Mesh(new THREE.PlaneGeometry(40, 40), new THREE.MeshLambertMaterial({ color: 0xe2cfa8 }));
+sand.rotation.x = -Math.PI / 2; scene.add(sand);
+
+// ---- gait ----
+const MAN_SPEED = 1.35;   // m/s, a brisk adult walk
+const STRIDE = 1.2;       // metres per full cycle (left + right step)
+const LEG_T = 0.46, LEG_S = 0.46, HIP_Y = 0.92;
+// Thigh angle from vertical (forward +) and knee bend, keyed over one cycle. Heel strike at 0.
+const HIP_K  = [[0, 0.42], [0.5, -0.28], [0.62, -0.22], [0.85, 0.45], [1, 0.42]];
+const KNEE_K = [[0, 0.08], [0.15, 0.28], [0.4, 0.08], [0.6, 0.7], [0.73, 1.05], [0.9, 0.2], [1, 0.08]];
+function gaitCurve(p, keys) {
+  p -= Math.floor(p);
+  for (let i = 0; i < keys.length - 1; i++) {
+    const [p0, v0] = keys[i], [p1, v1] = keys[i + 1];
+    if (p <= p1) { let u = (p - p0) / (p1 - p0); u = u * u * (3 - 2 * u); return v0 + (v1 - v0) * u; }
+  }
+  return keys[keys.length - 1][1];
+}
+// How far below the hip the foot is for a thigh angle h and knee bend k (shin at h - k).
+const legReach = (h, k) => LEG_T * Math.cos(h) + LEG_S * Math.cos(h - k);
+
+// ---- a figure made of capsules ----
+const ink = new THREE.MeshLambertMaterial({ color: 0x3a3340 });
+const capsule = (len, r) => { const m = new THREE.Mesh(new THREE.CapsuleGeometry(r, len - 2 * r, 4, 8), ink); m.position.y = -len / 2; return m; };
+const man = new THREE.Group(); scene.add(man);
+const pelvis = new THREE.Group(); man.add(pelvis);
+const torso = capsule(0.55, 0.09); torso.position.y = 0.3; pelvis.add(torso);
+const head = new THREE.Mesh(new THREE.SphereGeometry(0.11, 16, 12), ink); head.position.y = 0.72; pelvis.add(head);
+const legs = [-1, 1].map(side => {
+  const thigh = new THREE.Group(); thigh.position.x = side * 0.09; pelvis.add(thigh);
+  thigh.add(capsule(LEG_T, 0.055));
+  const shin = new THREE.Group(); shin.position.y = -LEG_T; thigh.add(shin);
+  shin.add(capsule(LEG_S, 0.05));
+  const foot = new THREE.Object3D(); foot.position.y = -LEG_S; shin.add(foot);
+  return { thigh, shin, foot, side };
+});
+const arms = [-1, 1].map(side => {
+  const arm = new THREE.Group(); arm.position.set(side * 0.16, 0.55, 0); pelvis.add(arm);
+  arm.add(capsule(0.55, 0.045));
+  return arm;
+});
+
+// ---- footprints ----
+const printGeo = new THREE.CircleGeometry(0.06, 12); printGeo.scale(1, 1.9, 1); printGeo.rotateX(-Math.PI / 2);
+const prints = [];
+function dropPrint(pos, heading) {
+  const mat = new THREE.MeshBasicMaterial({ color: 0x9b8462, transparent: true, depthWrite: false });
+  const m = new THREE.Mesh(printGeo, mat);
+  m.position.set(pos.x, 0.002, pos.z); m.rotation.y = heading;
+  scene.add(m); prints.push({ m, born: clock.elapsedTime });
+}
+
+// ---- walking around a circle ----
+const R = 3.2, g = { a: 0, phase: 0, pos: new THREE.Vector2(R, 0) };
+const clock = new THREE.Clock();
+const fp = new THREE.Vector3();
+let lastHalf = 0;
+
+function resize() {
+  renderer.setSize(innerWidth, innerHeight);
+  camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+}
+addEventListener('resize', resize); resize();
+camera.position.set(0, 4.2, 5.6); camera.lookAt(0, 0, 0);
+
+renderer.setAnimationLoop(() => {
+  const dt = Math.min(clock.getDelta(), .05), t = clock.elapsedTime;
+  const px0 = g.pos.x, pz0 = g.pos.y;
+  g.a += MAN_SPEED * dt / R;
+  g.pos.set(Math.cos(g.a) * R, Math.sin(g.a) * R);
+  // Phase advances by distance moved: speed up the walker and the legs keep up on their own.
+  const moved = Math.hypot(g.pos.x - px0, g.pos.y - pz0);
+  g.phase += moved / STRIDE;
+
+  const heading = Math.atan2(-Math.sin(g.a), Math.cos(g.a)); // local +z along the direction of travel
+  man.position.set(g.pos.x, 0, g.pos.y);
+  man.rotation.y = heading;
+
+  const pose = legs.map((l, i) => {
+    const p = g.phase + i * 0.5;      // right leg half a cycle behind
+    return { h: gaitCurve(p, HIP_K), k: gaitCurve(p, KNEE_K) };
+  });
+  // Hip height: whichever foot reaches lower is the one on the ground.
+  const hipY = Math.max(legReach(pose[0].h, pose[0].k), legReach(pose[1].h, pose[1].k)) + (HIP_Y - LEG_T - LEG_S);
+  pelvis.position.y = hipY;
+  legs.forEach((l, i) => { l.thigh.rotation.x = -pose[i].h; l.shin.rotation.x = pose[i].k; });
+  arms.forEach((a, i) => { a.rotation.x = -pose[1 - i].h * 0.7; }); // each arm swings with the opposite leg
+
+  // A print each time a phase crosses a half cycle: that is a heel strike for one foot.
+  const half = Math.floor(g.phase * 2);
+  if (half !== lastHalf) {
+    lastHalf = half;
+    const leg = legs[half % 2 === 0 ? 0 : 1];
+    man.updateMatrixWorld(true);
+    leg.foot.getWorldPosition(fp);
+    dropPrint(fp, heading);
+  }
+  // Prints fade over 22 seconds, then go.
+  for (let i = prints.length - 1; i >= 0; i--) {
+    const f = 1 - Math.min(1, (t - prints[i].born) / 22);
+    prints[i].m.material.opacity = 0.8 * f;
+    if (f <= 0) { scene.remove(prints[i].m); prints[i].m.material.dispose(); prints.splice(i, 1); }
+  }
+  renderer.render(scene, camera);
+});
+</script>
+</body>
+</html>

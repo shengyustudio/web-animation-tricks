@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Two-bone IK stick figure</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #f4ecdd; overflow: hidden; font: 14px/1.4 system-ui, sans-serif; color: #3a2f25; }
+  canvas { display: block; width: 100%; height: 100%; touch-action: none; }
+  p { position: absolute; left: 12px; top: 8px; margin: 0; opacity: .7; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<p>Move the mouse (or drag) left and right. The figure runs to follow it.</p>
+<script>
+// Two-bone IK + a run cycle driven by one phase variable.
+// Explained in https://shengyugames.com/devlog/two-bone-ik-stick-figure-animation
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+const PI = Math.PI;
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const sgn = v => (v < 0 ? -1 : 1);
+
+// Middle joint (knee / elbow) of a two-bone chain from root r toward target tg.
+function ik(r, tg, L1, L2, sign) {
+  const dx = tg.x - r.x, dy = tg.y - r.y;
+  const d = clamp(Math.hypot(dx, dy), Math.abs(L1 - L2) + .01, L1 + L2 - .01);
+  const a = Math.acos(clamp((L1 * L1 + d * d - L2 * L2) / (2 * L1 * d), -1, 1));
+  const ang = Math.atan2(dy, dx) + sign * a;
+  return { x: r.x + Math.cos(ang) * L1, y: r.y + Math.sin(ang) * L1 };
+}
+
+const RUN = 260;                      // full run speed, units per second
+const P = { x: 0, vx: 0, f: 1, ph: 0 };
+let targetX = 0, scale = 1, W = 0, H = 0;
+
+function resize() {
+  const dpr = Math.min(devicePixelRatio || 1, 2);
+  cv.width = innerWidth * dpr; cv.height = innerHeight * dpr;
+  scale = cv.height / 440;            // the drawing space is always ~440 units tall
+  W = cv.width / scale; H = 440;
+  if (!P.x) P.x = targetX = W / 2;
+}
+addEventListener('resize', resize); resize();
+cv.addEventListener('pointermove', e => { targetX = e.clientX / innerWidth * W; });
+cv.addEventListener('pointerdown', e => { targetX = e.clientX / innerWidth * W; });
+
+function line(pts, w) {
+  ctx.lineWidth = w; ctx.beginPath(); ctx.moveTo(pts[0].x, pts[0].y);
+  for (const p of pts.slice(1)) ctx.lineTo(p.x, p.y);
+  ctx.stroke();
+}
+
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(.05, (now - last) / 1000); last = now;
+
+  // Steer toward the pointer: accelerate, then brake near it.
+  const gap = targetX - P.x;
+  const want = Math.abs(gap) < 6 ? 0 : clamp(gap * 3, -RUN, RUN);
+  P.vx += (want - P.vx) * Math.min(1, dt * 6);
+  P.x += P.vx * dt;
+  if (Math.abs(P.vx) > 8) P.f = sgn(P.vx);
+  const sp = Math.abs(P.vx), r = clamp(sp / RUN, 0, 1);
+  P.ph += dt * (4 + sp * .052);       // the phase runs faster the faster we go
+
+  const groundY = H * .72, f = P.f;
+  const bob = Math.abs(Math.sin(P.ph)) * 2.5 * r;
+  const lean = clamp(P.vx / RUN, -1.6, 1.6) * .16;
+  const hip = { x: P.x, y: groundY - 31 + bob };          // legs are 32 long: knees never lock
+  const neck = { x: hip.x + Math.sin(lean) * 21, y: hip.y - Math.cos(lean) * 21 };
+  const sh = { x: hip.x + Math.sin(lean) * 17, y: hip.y - Math.cos(lean) * 17 };
+  const head = { x: neck.x + Math.sin(lean) * 11, y: neck.y - Math.cos(lean) * 11 };
+
+  // Feet: sine swings forward/back, the positive half of cosine lifts. Second foot is half a cycle behind.
+  const feet = [];
+  for (let i = 0; i < 2; i++) {
+    const ph = P.ph + i * PI;
+    const stride = 4 + 17 * r, lift = 12 * r;
+    const stance = (1 - r) * (i ? -6 : 6) * f;
+    feet.push({ x: P.x + f * Math.sin(ph) * stride + stance, y: groundY - Math.max(0, Math.cos(ph)) * lift });
+  }
+  // Hands swing opposite to the feet.
+  const hands = [0, 1].map(i => {
+    const ph = P.ph + i * PI + PI;
+    return { x: sh.x + f * Math.sin(ph) * (4 + 12 * r) + f * 3, y: sh.y + 20 - Math.max(0, -Math.cos(ph)) * 6 * r };
+  });
+
+  ctx.setTransform(scale, 0, 0, scale, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+  ctx.strokeStyle = '#c9b9a0'; ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.moveTo(0, groundY + 1); ctx.lineTo(W, groundY + 1); ctx.stroke();
+
+  ctx.strokeStyle = '#2a2230'; ctx.lineCap = ctx.lineJoin = 'round';
+  // The knee bends toward the direction of travel; elbows use the opposite sign.
+  feet.forEach(ft => line([hip, ik(hip, ft, 16, 16, -f), ft], 4));
+  line([hip, neck], 4.4);
+  hands.forEach(hd => line([sh, ik(sh, hd, 13, 13, f), hd], 3.6));
+  ctx.lineWidth = 3.4; ctx.beginPath(); ctx.arc(head.x, head.y, 8.6, 0, PI * 2); ctx.stroke();
+
+  // Debug: the target point.
+  ctx.fillStyle = '#e5432b'; ctx.beginPath(); ctx.arc(targetX, groundY + 8, 3, 0, PI * 2); ctx.fill();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
